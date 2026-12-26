@@ -575,4 +575,1396 @@ function CineSubProCore() {
   // Media & playback state
   const [mediaFile, setMediaFile] = useState(null);
   const [mediaUrl, setMediaUrl] = useState('');
-  const [isA
+  const [isAudioOnly, setIsAudioOnly] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+
+  // Subtitles & translation mode state
+  const [cues, setCues] = useState([]);
+  const [activeCueId, setActiveCueId] = useState(null);
+  const [showSubtitles, setShowSubtitles] = useState(true);
+  const [translationMode, setTranslationMode] = useState('fusha');
+  const [exportFormat, setExportFormat] = useState('arabic');
+
+  // Subtitle styling (10px - 48px) & draggable position + sync offset
+  const [fontSize, setFontSize] = useState(() => {
+    const saved = Number(safeStorageGet('cinesub_font_size', '22'));
+    return Number.isFinite(saved) && saved >= 10 && saved <= 48 ? saved : 22;
+  });
+  const [bgOpacity, setBgOpacity] = useState(80);
+  const [verticalPos, setVerticalPos] = useState(12);
+  const [fontColor, setFontColor] = useState('#fef08a');
+  const [showCustomize, setShowCustomize] = useState(false);
+
+  const [syncOffset, setSyncOffset] = useState(() => {
+    const saved = Number(safeStorageGet('cinesub_sync_offset', '0'));
+    return Number.isFinite(saved) ? Math.max(-2, Math.min(2, saved)) : 0;
+  });
+  const [subtitlePos, setSubtitlePos] = useState(() => {
+    try {
+      const raw = safeStorageGet('cinesub_subtitle_pos', '');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const x = safeNumber(parsed?.x, 50);
+        const y = safeNumber(parsed?.y, 88);
+        return {
+          x: Math.max(5, Math.min(95, x)),
+          y: Math.max(4, Math.min(92, y)),
+        };
+      }
+    } catch (_) {}
+    return { x: 50, y: 88 };
+  });
+  const [isDraggingSubtitle, setIsDraggingSubtitle] = useState(false);
+
+  // Environment/session API key (no UI input or blocker)
+  const [apiKey] = useState(() => {
+    const stored = safeStorageGet('cinesub_api_key', '').trim();
+    return stored || resolveDefaultApiKey();
+  });
+  const [activeEngineModel, setActiveEngineModel] = useState(PRIMARY_FLASH_MODEL);
+  const [showSettings, setShowSettings] = useState(false);
+  const [chunkSeconds, setChunkSeconds] = useState(45);
+
+  // Chunked processing controls
+  const [chunks, setChunks] = useState([]);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [logs, setLogs] = useState([]);
+  const [micStatus, setMicStatus] = useState('جاهز للاختبار');
+  const [toast, setToast] = useState(null);
+
+  // Global error recovery banner (captures window error & unhandledrejection)
+  const [fatalError, setFatalError] = useState('');
+
+  // Fullscreen & Landscape Overlay (SafePortal-based, no CSS rotate freezes)
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isOverlayOpen, setIsOverlayOpen] = useState(false);
+  const [manualLandscapeLock, setManualLandscapeLock] = useState(false);
+  const [showOverlayControls, setShowOverlayControls] = useState(true);
+
+  // Refs
+  const mediaRef = useRef(null);
+  const mediaUrlRef = useRef('');
+  const playerContainerRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const subInputRef = useRef(null);
+  const rafRef = useRef(null);
+  const currentTimeRef = useRef(0);
+  const activeCueIdRef = useRef(null);
+  const cuesRef = useRef([]);
+  const controlFlagRef = useRef({ cancelled: false, paused: false });
+  const overlayTimerRef = useRef(null);
+  const toastTimerRef = useRef(null);
+  const lastLogRef = useRef('');
+  const syncOffsetRef = useRef(syncOffset);
+  const dragHoldTimerRef = useRef(null);
+  const dragStateRef = useRef({
+    active: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    origX: 50,
+    origY: 88,
+  });
+
+  useEffect(() => {
+    cuesRef.current = cues;
+  }, [cues]);
+
+  useEffect(() => {
+    syncOffsetRef.current = syncOffset;
+    safeStorageSet('cinesub_sync_offset', syncOffset);
+  }, [syncOffset]);
+
+  useEffect(() => {
+    try {
+      safeStorageSet('cinesub_subtitle_pos', JSON.stringify(subtitlePos));
+    } catch (_) {}
+  }, [subtitlePos]);
+
+  const addLog = useCallback((message, level = 'info') => {
+    const key = `${level}:${message}`;
+    if (lastLogRef.current === key) return;
+    lastLogRef.current = key;
+    const stamp = new Date().toLocaleTimeString('ar-IQ', { hour12: false });
+    setLogs((prev) => [{ id: `${Date.now()}-${Math.random()}`, stamp, message, level }, ...prev].slice(0, 80));
+  }, []);
+
+  const showToast = useCallback((message, tone = 'info') => {
+    setToast({ message, tone });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  // Global window error & unhandledrejection listeners (prevents blank white screens)
+  useEffect(() => {
+    const onWindowError = (event) => {
+      try {
+        const msg = event?.error?.message || event?.message || '';
+        if (msg && /Script error/i.test(msg)) return;
+        addLog(`خطأ غير متوقع: ${msg || 'تعذر إكمال العملية'}`, 'error');
+      } catch (_) {}
+    };
+
+    const onUnhandledRejection = (event) => {
+      try {
+        const reason = event?.reason;
+        const msg =
+          typeof reason === 'string'
+            ? reason
+            : reason?.message || 'رفض وعد غير معالج (Unhandled Rejection)';
+        addLog(`تنبيه شبكة/وعد: ${msg}`, 'warn');
+      } catch (_) {}
+    };
+
+    window.addEventListener('error', onWindowError);
+    window.addEventListener('unhandledrejection', onUnhandledRejection);
+    return () => {
+      window.removeEventListener('error', onWindowError);
+      window.removeEventListener('unhandledrejection', onUnhandledRejection);
+    };
+  }, [addLog]);
+
+  // Persist settings safely
+  useEffect(() => {
+    safeStorageSet('cinesub_font_size', fontSize);
+  }, [fontSize]);
+
+  // Persist cues per media session
+  useEffect(() => {
+    if (!mediaFile || cues.length === 0) return;
+    const sessionKey = `cinesub_cues_${mediaFile.name}_${mediaFile.size}`;
+    try {
+      safeStorageSet(sessionKey, JSON.stringify(cues.slice(0, 1500)));
+    } catch (_) {}
+  }, [cues, mediaFile]);
+
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      controlFlagRef.current.cancelled = true;
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (overlayTimerRef.current) clearTimeout(overlayTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (dragHoldTimerRef.current) clearTimeout(dragHoldTimerRef.current);
+      if (mediaUrlRef.current) {
+        try {
+          URL.revokeObjectURL(mediaUrlRef.current);
+        } catch (_) {}
+      }
+    };
+  }, []);
+
+  // requestAnimationFrame subtitle synchronization (with real-time sync offset)
+  const syncActiveCueForTime = useCallback((rawTime) => {
+    const adjustedTime = safeNumber(rawTime, 0) - safeNumber(syncOffsetRef.current, 0);
+    const list = cuesRef.current;
+    let matchedId = null;
+    for (let i = 0; i < list.length; i += 1) {
+      if (adjustedTime >= list[i].start && adjustedTime <= list[i].end) {
+        matchedId = list[i].id;
+        break;
+      }
+    }
+    if (matchedId !== activeCueIdRef.current) {
+      activeCueIdRef.current = matchedId;
+      setActiveCueId(matchedId);
+    }
+  }, []);
+
+  useEffect(() => {
+    const tick = () => {
+      try {
+        const el = mediaRef.current;
+        if (el) {
+          const t = safeNumber(el.currentTime, 0);
+          if (!el.paused && !el.ended) {
+            currentTimeRef.current = t;
+            setCurrentTime(t);
+          }
+          syncActiveCueForTime(t);
+        }
+      } catch (_) {}
+      rafRef.current = requestAnimationFrame(tick);
+    };
+
+    rafRef.current = requestAnimationFrame(tick);
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
+  }, [syncActiveCueForTime]);
+
+  const activeCue = useMemo(
+    () => cues.find((c) => c.id === activeCueId) || null,
+    [cues, activeCueId]
+  );
+
+  // Press-and-Hold (~180ms) Pointer Events Drag-to-Reposition Subtitle Overlay
+  const handleSubtitlePointerDown = useCallback((e) => {
+    e.stopPropagation();
+    try {
+      if (dragHoldTimerRef.current) clearTimeout(dragHoldTimerRef.current);
+      const pointerId = e.pointerId;
+      const clientX = e.clientX;
+      const clientY = e.clientY;
+      const target = e.currentTarget;
+
+      dragStateRef.current = {
+        active: false,
+        pointerId,
+        startX: clientX,
+        startY: clientY,
+        origX: subtitlePos.x,
+        origY: subtitlePos.y,
+      };
+
+      dragHoldTimerRef.current = setTimeout(() => {
+        try {
+          dragStateRef.current.active = true;
+          setIsDraggingSubtitle(true);
+          if (target && typeof target.setPointerCapture === 'function') {
+            target.setPointerCapture(pointerId);
+          }
+        } catch (_) {}
+      }, 180);
+    } catch (_) {}
+  }, [subtitlePos.x, subtitlePos.y]);
+
+  const handleSubtitlePointerMove = useCallback((e) => {
+    const ds = dragStateRef.current;
+    if (!ds.active || e.pointerId !== ds.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    try {
+      const container = playerContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      const dxPct = ((e.clientX - ds.startX) / rect.width) * 100;
+      const dyPct = ((e.clientY - ds.startY) / rect.height) * 100;
+
+      const nextX = Math.max(5, Math.min(95, ds.origX + dxPct));
+      const nextY = Math.max(4, Math.min(92, ds.origY + dyPct));
+
+      setSubtitlePos({ x: nextX, y: nextY });
+      setVerticalPos(Math.round(Math.max(4, Math.min(92, 100 - nextY))));
+    } catch (_) {}
+  }, []);
+
+  const endSubtitleDrag = useCallback((e) => {
+    try {
+      if (dragHoldTimerRef.current) {
+        clearTimeout(dragHoldTimerRef.current);
+        dragHoldTimerRef.current = null;
+      }
+      const ds = dragStateRef.current;
+      if (ds.active) {
+        try {
+          if (e?.currentTarget && typeof e.currentTarget.releasePointerCapture === 'function') {
+            e.currentTarget.releasePointerCapture(ds.pointerId);
+          }
+        } catch (_) {}
+        ds.active = false;
+        setIsDraggingSubtitle(false);
+      }
+    } catch (_) {
+      setIsDraggingSubtitle(false);
+    }
+  }, []);
+
+  const handleResetSubtitlePosition = useCallback(() => {
+    setSubtitlePos({ x: 50, y: 88 });
+    setVerticalPos(12);
+    showToast('تمت إعادة تمركز الترجمة', 'info');
+  }, [showToast]);
+
+  // Safe file upload (no eager audio decoding on selection)
+  const handleFileChange = (e) => {
+    const file = e.target?.files?.[0];
+    if (!file) return;
+
+    try {
+      controlFlagRef.current.cancelled = true;
+      setIsProcessing(false);
+      setIsPaused(false);
+      setChunks([]);
+      setCurrentTime(0);
+      currentTimeRef.current = 0;
+      setDuration(0);
+      setActiveCueId(null);
+      activeCueIdRef.current = null;
+
+      if (mediaUrlRef.current) {
+        try {
+          URL.revokeObjectURL(mediaUrlRef.current);
+        } catch (_) {}
+      }
+
+      const nextUrl = URL.createObjectURL(file);
+      mediaUrlRef.current = nextUrl;
+      setMediaUrl(nextUrl);
+      setMediaFile(file);
+      setIsAudioOnly(file.type.startsWith('audio/') || /\.(mp3|wav|m4a|aac|ogg)$/i.test(file.name));
+
+      const savedKey = `cinesub_cues_${file.name}_${file.size}`;
+      const savedRaw = safeStorageGet(savedKey, '');
+      if (savedRaw) {
+        try {
+          const parsed = JSON.parse(savedRaw);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setCues(parsed);
+            addLog(`تمت استعادة ${parsed.length} سطر ترجمة محفوظ تلقائياً.`, 'success');
+          } else {
+            setCues([]);
+          }
+        } catch (_) {
+          setCues([]);
+        }
+      } else {
+        setCues([]);
+      }
+
+      addLog(`تم تحميل الملف: ${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MB)`, 'info');
+      showToast('تم تحميل الملف بنجاح', 'success');
+    } catch (err) {
+      addLog(`فشل تحميل الملف: ${err?.message || 'خطأ غير معروف'}`, 'error');
+      showToast('تعذر فتح الملف', 'error');
+    }
+  };
+
+  const handleSubtitleImport = (e) => {
+    const file = e.target?.files?.[0];
+    if (!file) return;
+    try {
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const parsed = parseSubtitleFile(String(reader.result || ''), file.name);
+          if (parsed.length === 0) {
+            showToast('لم يتم العثور على أسطر ترجمة صالحة', 'warn');
+            return;
+          }
+          setCues(parsed);
+          addLog(`تم استيراد ${parsed.length} سطر من ${file.name}`, 'success');
+          showToast('تم استيراد ملف الترجمة', 'success');
+        } catch (_) {
+          showToast('فشل قراءة ملف الترجمة', 'error');
+        }
+      };
+      reader.onerror = () => showToast('تعذر قراءة ملف الترجمة', 'error');
+      reader.readAsText(file);
+    } catch (_) {
+      showToast('تعذر فتح ملف الترجمة', 'error');
+    }
+  };
+
+  const handleExport = (ext) => {
+    if (cues.length === 0) {
+      showToast('لا توجد ترجمة للتصدير', 'warn');
+      return;
+    }
+    try {
+      let content = '';
+      let mime = 'text/plain;charset=utf-8';
+      if (ext === 'srt') {
+        content = buildSrtExport(cues, exportFormat);
+      } else if (ext === 'vtt') {
+        content = buildVttExport(cues, exportFormat);
+        mime = 'text/vtt;charset=utf-8';
+      } else {
+        content = buildTxtExport(cues, exportFormat);
+      }
+
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const baseName = (mediaFile?.name || 'aureumsub-gold').replace(/\.[^/.]+$/, '');
+      a.href = url;
+      a.download = `${baseName}.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch (_) {}
+      }, 1000);
+      showToast(`تم تصدير ملف ${ext.toUpperCase()}`, 'success');
+    } catch (_) {
+      showToast('تعذر تصدير ملف الترجمة', 'error');
+    }
+  };
+
+  const togglePlay = useCallback(async () => {
+    const el = mediaRef.current;
+    if (!el || !mediaUrl) return;
+    try {
+      if (el.paused) {
+        await el.play();
+        setIsPlaying(true);
+      } else {
+        el.pause();
+        setIsPlaying(false);
+      }
+    } catch (err) {
+      addLog(`تعذر تشغيل الوسائط: ${err?.message || 'تحقق من المتصفح'}`, 'warn');
+    }
+  }, [mediaUrl, addLog]);
+
+  const seekTo = useCallback((sec, shouldPlay = false) => {
+    const el = mediaRef.current;
+    const clamped = Math.max(0, safeNumber(sec, 0));
+    currentTimeRef.current = clamped;
+    setCurrentTime(clamped);
+    if (el) {
+      try {
+        el.currentTime = clamped;
+        if (shouldPlay) {
+          const p = el.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        }
+      } catch (_) {}
+    }
+  }, []);
+
+  const revealOverlayControls = useCallback(() => {
+    setShowOverlayControls(true);
+    if (overlayTimerRef.current) clearTimeout(overlayTimerRef.current);
+    overlayTimerRef.current = setTimeout(() => {
+      setShowOverlayControls(false);
+    }, 3200);
+  }, []);
+
+  const toggleFullscreenMode = async () => {
+    const container = playerContainerRef.current;
+    let fsEl = null;
+    try {
+      fsEl =
+        document.fullscreenElement ||
+        document.webkitFullscreenElement ||
+        document.msFullscreenElement;
+    } catch (_) {}
+
+    const active = Boolean(fsEl) || isOverlayOpen;
+
+    if (active) {
+      setIsOverlayOpen(false);
+      setManualLandscapeLock(false);
+      try {
+        screen.orientation?.unlock?.();
+      } catch (_) {}
+      if (fsEl) {
+        try {
+          if (document.exitFullscreen) await document.exitFullscreen();
+          else if (document.webkitExitFullscreen) await document.webkitExitFullscreen();
+          else if (document.msExitFullscreen) await document.msExitFullscreen();
+        } catch (_) {}
+      }
+      setIsFullscreen(false);
+      return;
+    }
+
+    setIsOverlayOpen(true);
+    revealOverlayControls();
+
+    if (container) {
+      try {
+        if (container.requestFullscreen) await container.requestFullscreen();
+        else if (container.webkitRequestFullscreen) await container.webkitRequestFullscreen();
+        else if (container.msRequestFullscreen) await container.msRequestFullscreen();
+      } catch (_) {}
+    }
+  };
+
+  const handleLandscapeLockToggle = async () => {
+    const next = !manualLandscapeLock;
+    setManualLandscapeLock(next);
+    revealOverlayControls();
+    try {
+      if (next && screen.orientation && typeof screen.orientation.lock === 'function') {
+        await screen.orientation.lock('landscape');
+        addLog('تم طلب قفل الاتجاه الأفقي من النظام.', 'info');
+      } else if (!next && screen.orientation && typeof screen.orientation.unlock === 'function') {
+        screen.orientation.unlock();
+      }
+    } catch (_) {
+      addLog('تم تبديل وضع العرض الأفقي (بدون تدوير CSS مجمّد للمس).', 'info');
+    }
+  };
+
+  // Chunked 16kHz Mono WAV Extraction & Sequential Gemini Flash Translation
+  const runChunkedTranslation = async (retryOnlyFailed = false) => {
+    if (!mediaFile || !mediaUrl) {
+      showToast('ارفع فيديو أو ملفاً صوتياً أولاً', 'warn');
+      return;
+    }
+
+    controlFlagRef.current.cancelled = false;
+    controlFlagRef.current.paused = false;
+    setIsProcessing(true);
+    setIsPaused(false);
+
+    let audioCtx = null;
+
+    try {
+      let workingChunks = chunks;
+
+      if (!retryOnlyFailed || chunks.length === 0) {
+        addLog('جارٍ استخراج الصوت وتحويله إلى 16kHz Mono WAV على دفعات...', 'info');
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) {
+          throw new Error('متصفحك لا يدعم Web Audio API لاستخراج الصوت.');
+        }
+
+        const rawBuffer = await mediaFile.arrayBuffer();
+        audioCtx = new AudioCtx();
+        const decoded = await audioCtx.decodeAudioData(rawBuffer.slice(0));
+        try {
+          await audioCtx.close();
+          audioCtx = null;
+        } catch (_) {}
+
+        const totalDuration = decoded.duration;
+        setDuration(totalDuration);
+
+        const targetRate = 16000;
+        const stepSec = Math.max(15, safeNumber(chunkSeconds, 45));
+        const planned = [];
+
+        for (let start = 0; start < totalDuration; start += stepSec) {
+          const end = Math.min(totalDuration, start + stepSec);
+          const startSample = Math.floor(start * decoded.sampleRate);
+          const endSample = Math.floor(end * decoded.sampleRate);
+          const length = Math.max(1, endSample - startSample);
+
+          const mono = new Float32Array(length);
+          const numChannels = decoded.numberOfChannels || 1;
+          for (let ch = 0; ch < numChannels; ch += 1) {
+            const channelData = decoded.getChannelData(ch);
+            for (let i = 0; i < length; i += 1) {
+              mono[i] += (channelData[startSample + i] || 0) / numChannels;
+            }
+          }
+
+          const targetLength = Math.max(1, Math.round((length * targetRate) / decoded.sampleRate));
+          const resampled = new Float32Array(targetLength);
+          for (let i = 0; i < targetLength; i += 1) {
+            const srcIdx = (i * decoded.sampleRate) / targetRate;
+            const idx0 = Math.floor(srcIdx);
+            const idx1 = Math.min(length - 1, idx0 + 1);
+            const frac = srcIdx - idx0;
+            resampled[i] = mono[idx0] * (1 - frac) + mono[idx1] * frac;
+          }
+
+          const wavBlob = encodeMonoWav16k(resampled, targetRate);
+          const wavBase64 = arrayBufferToBase64(await wavBlob.arrayBuffer());
+          planned.push({
+            index: planned.length,
+            start,
+            end,
+            wavBase64,
+            status: 'pending',
+          });
+        }
+
+        workingChunks = planned;
+        setChunks(planned.map(({ wavBase64, ...meta }) => meta));
+        setCues([]);
+        addLog(`تم تقسيم الصوت إلى ${planned.length} مقطعاً جاهزاً للترجمة.`, 'success');
+      }
+
+      let contextSummary = '';
+      const collectedCues = retryOnlyFailed ? [...cues] : [];
+
+      for (let i = 0; i < workingChunks.length; i += 1) {
+        if (controlFlagRef.current.cancelled) {
+          addLog('تم إلغاء عملية الترجمة.', 'warn');
+          break;
+        }
+
+        while (controlFlagRef.current.paused && !controlFlagRef.current.cancelled) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+
+        const chunk = workingChunks[i];
+        if (retryOnlyFailed && chunk.status === 'done') continue;
+
+        setChunks((prev) =>
+          prev.map((c, idx) => (idx === i ? { ...c, status: 'processing' } : c))
+        );
+
+        try {
+          const result = await translateChunkWithGemini({
+            apiKey,
+            wavBase64: chunk.wavBase64,
+            chunkStart: chunk.start,
+            chunkEnd: chunk.end,
+            mode: translationMode,
+            contextSummary,
+            onLog: addLog,
+          });
+
+          contextSummary = result.contextSummary;
+          chunk.status = 'done';
+          setActiveEngineModel(result.modelUsed || PRIMARY_FLASH_MODEL);
+          setChunks((prev) =>
+            prev.map((c, idx) =>
+              idx === i ? { ...c, status: 'done', modelUsed: result.modelUsed } : c
+            )
+          );
+
+          if (result.cues.length > 0) {
+            collectedCues.push(...result.cues);
+            collectedCues.sort((a, b) => a.start - b.start);
+            setCues([...collectedCues]);
+          }
+          addLog(`اكتمل المقطع ${i + 1}/${workingChunks.length} (${result.modelUsed})`, 'success');
+        } catch (err) {
+          chunk.status = 'error';
+          setChunks((prev) =>
+            prev.map((c, idx) => (idx === i ? { ...c, status: 'error' } : c))
+          );
+          addLog(`فشل المقطع ${i + 1}: ${err?.message || 'خطأ'}`, 'error');
+        }
+      }
+
+      if (!controlFlagRef.current.cancelled && mediaRef.current) {
+        seekTo(0, true);
+        addLog('اكتملت الترجمة — تم تشغيل الفيديو تلقائياً من البداية.', 'success');
+      }
+    } catch (err) {
+      addLog(`خطأ أثناء المعالجة: ${err?.message || 'تعذر استخراج الصوت'}`, 'error');
+      showToast('حدث خطأ أثناء الترجمة', 'error');
+    } finally {
+      if (audioCtx) {
+        try {
+          await audioCtx.close();
+        } catch (_) {}
+      }
+      setIsProcessing(false);
+      setIsPaused(false);
+    }
+  };
+
+  const togglePauseProcessing = () => {
+    const next = !isPaused;
+    controlFlagRef.current.paused = next;
+    setIsPaused(next);
+    addLog(next ? 'تم إيقاف الترجمة مؤقتاً.' : 'تم استئناف الترجمة.', 'info');
+  };
+
+  const cancelProcessing = () => {
+    controlFlagRef.current.cancelled = true;
+    controlFlagRef.current.paused = false;
+    setIsProcessing(false);
+    setIsPaused(false);
+  };
+
+  const handleMicTest = async () => {
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setMicStatus('غير مدعوم في هذا المتصفح');
+        return;
+      }
+      setMicStatus('جارٍ الاختبار...');
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach((t) => t.stop());
+      setMicStatus('الميكروفون يعمل بنجاح');
+      showToast('اختبار الميكروفون ناجح', 'success');
+    } catch (_) {
+      setMicStatus('تم رفض إذن الميكروفون');
+      showToast('تعذر الوصول للميكروفون', 'warn');
+    }
+  };
+
+  const updateCueArabic = (id, arabicText) => {
+    setCues((prev) => prev.map((c) => (c.id === id ? { ...c, arabicText } : c)));
+  };
+
+  if (fatalError) {
+    return (
+      <CrashRecoveryScreen
+        errorMessage={fatalError}
+        onReload={() => {
+          try {
+            window.location.reload();
+          } catch (_) {
+            setFatalError('');
+          }
+        }}
+        onResetSession={() => {
+          safeClearCineSubStorage();
+          setFatalError('');
+        }}
+      />
+    );
+  }
+
+  const isOverlayActive = isOverlayOpen || isFullscreen;
+  const failedChunksCount = chunks.filter((c) => c.status === 'error').length;
+
+  const playerNode = (
+    <div
+      ref={playerContainerRef}
+      dir="rtl"
+      onMouseMove={isOverlayActive ? revealOverlayControls : undefined}
+      onTouchStart={isOverlayActive ? revealOverlayControls : undefined}
+      className={
+        isOverlayActive
+          ? 'fixed inset-0 z-[9999] h-screen w-screen bg-black flex items-center justify-center overflow-hidden touch-manipulation'
+          : 'relative h-full w-full bg-black flex items-center justify-center overflow-hidden'
+      }
+    >
+      {isAudioOnly ? (
+        <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-[#0b0905] via-[#1c1509] to-[#090704] p-6">
+          <FileAudio className="h-14 w-14 text-[#F5D76E] drop-shadow-[0_0_16px_rgba(212,175,55,0.45)] mb-3" />
+          <p className="text-sm font-bold text-amber-100">{mediaFile?.name || 'ملف صوتي'}</p>
+          <audio
+            ref={mediaRef}
+            src={mediaUrl || undefined}
+            muted={isMuted}
+            playsInline
+            preload="metadata"
+            onLoadedMetadata={(e) => setDuration(safeNumber(e.currentTarget?.duration, 0))}
+            onPlay={() => setIsPlaying(true)}
+            onPause={() => setIsPlaying(false)}
+            onEnded={() => setIsPlaying(false)}
+            className="hidden"
+          />
+        </div>
+      ) : (
+        <video
+          ref={mediaRef}
+          src={mediaUrl || undefined}
+          muted={isMuted}
+          playsInline
+          preload="metadata"
+          onClick={togglePlay}
+          onLoadedMetadata={(e) => setDuration(safeNumber(e.currentTarget?.duration, 0))}
+          onTimeUpdate={(e) => {
+            const t = safeNumber(e.currentTarget?.currentTime, 0);
+            currentTimeRef.current = t;
+            setCurrentTime(t);
+            syncActiveCueForTime(t);
+          }}
+          onPlay={() => setIsPlaying(true)}
+          onPause={() => setIsPlaying(false)}
+          onEnded={() => setIsPlaying(false)}
+          className="h-full w-full object-contain bg-black cursor-pointer"
+        />
+      )}
+      {/* Synchronized & Draggable Arabic Subtitle Overlay (Press & Hold 180ms) */}
+      {showSubtitles && activeCue && (activeCue.arabicText || activeCue.originalText) && (
+        <div
+          onPointerDown={handleSubtitlePointerDown}
+          onPointerMove={handleSubtitlePointerMove}
+          onPointerUp={endSubtitleDrag}
+          onPointerCancel={endSubtitleDrag}
+          onClick={(e) => e.stopPropagation()}
+          title="اضغط باستمرار واسحب لتغيير مكان الترجمة"
+          className={`absolute z-30 select-none ${
+            isDraggingSubtitle
+              ? 'cursor-grabbing ring-2 ring-amber-400/90 rounded-xl shadow-[0_0_24px_rgba(251,191,36,0.45)]'
+              : 'cursor-grab'
+          }`}
+          style={{
+            left: `${subtitlePos.x}%`,
+            top: `${subtitlePos.y}%`,
+            transform: 'translate(-50%, -50%)',
+            maxWidth: '92%',
+            touchAction: isDraggingSubtitle ? 'none' : 'manipulation',
+          }}
+        >
+          <div
+            dir="rtl"
+            className="rounded-xl px-4 py-2 text-center font-extrabold leading-snug shadow-2xl"
+            style={{
+              fontSize: `${isOverlayActive ? Math.max(fontSize, 20) : fontSize}px`,
+              color: fontColor,
+              backgroundColor: `rgba(7, 9, 14, ${bgOpacity / 100})`,
+              textShadow: '0 2px 8px rgba(0,0,0,0.98)',
+            }}
+          >
+            {activeCue.arabicText || activeCue.originalText}
+          </div>
+        </div>
+      )}
+
+      {/* Overlay Top Controls */}
+      {isOverlayActive && (
+        <div
+          className={`absolute top-4 inset-x-4 z-40 flex items-center justify-between gap-2 transition-opacity duration-300 ${
+            showOverlayControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={toggleFullscreenMode}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-black/80 px-4 py-2 text-xs font-black text-white backdrop-blur-md hover:bg-rose-600/90 transition"
+          >
+            <Minimize className="h-4 w-4" />
+            <span>خروج من التكبير</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleLandscapeLockToggle}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-black backdrop-blur-md transition ${
+              manualLandscapeLock
+                ? 'border-amber-400 bg-amber-500/25 text-amber-200'
+                : 'border-white/20 bg-black/80 text-slate-200 hover:bg-slate-800'
+            }`}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>{manualLandscapeLock ? 'إلغاء قفل العرض' : 'قفل العرض'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Overlay Floating Bottom Control Bar */}
+      {isOverlayActive && (
+        <div
+          className={`absolute bottom-3 inset-x-4 z-40 rounded-2xl border border-white/15 bg-black/85 px-4 py-2.5 backdrop-blur-xl transition-opacity duration-300 space-y-2 ${
+            showOverlayControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <input
+            type="range"
+            min={0}
+            max={duration || 1}
+            step={0.1}
+            value={Math.min(currentTime, duration || 1)}
+            onChange={(e) => seekTo(parseFloat(e.target.value), false)}
+            className="w-full h-1.5 cursor-pointer accent-amber-400"
+            dir="ltr"
+          />
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={togglePlay}
+                className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-[#F5D76E] via-[#D4AF37] to-[#B8860B] text-[#090704] shadow-[0_0_14px_rgba(212,175,55,0.35)] hover:brightness-110 transition"
+              >
+                {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsMuted((m) => !m)}
+                className="rounded-lg p-1.5 text-amber-200/80 hover:bg-[#D4AF37]/15 transition"
+              >
+                {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+              </button>
+              <span className="font-mono text-xs text-amber-100/90" dir="ltr">
+                {formatClockDisplay(currentTime)} / {formatClockDisplay(duration)}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowSubtitles((s) => !s)}
+              className="inline-flex items-center gap-1 rounded-xl border border-[#D4AF37]/45 bg-[#D4AF37]/15 px-2.5 py-1 text-[11px] font-bold text-[#F5D76E]"
+            >
+              <Subtitles className="h-3.5 w-3.5" />
+              <span>{showSubtitles ? 'الترجمة مفعّلة' : 'الترجمة مخفية'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div
+      dir="rtl"
+      className="relative min-h-screen flex flex-col bg-[#090704] bg-[radial-gradient(ellipse_at_top_right,_rgba(212,175,55,0.16),_transparent_50%),radial-gradient(ellipse_at_bottom_left,_rgba(184,134,11,0.14),_transparent_55%),radial-gradient(circle_at_center,_rgba(245,215,110,0.05),_transparent_65%)] text-amber-50 selection:bg-[#D4AF37]/30 selection:text-[#F5D76E]"
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/*,audio/*"
+        onChange={handleFileChange}
+        className="hidden"
+      />
+      <input
+        ref={subInputRef}
+        type="file"
+        accept=".srt,.vtt,.txt"
+        onChange={handleSubtitleImport}
+        className="hidden"
+      />
+
+      {toast && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[10000] rounded-2xl border border-[#D4AF37]/50 bg-[#120e07]/95 px-4 py-2 text-xs font-bold text-[#F5D76E] shadow-[0_8px_30px_rgba(212,175,55,0.25)] backdrop-blur-xl">
+          {toast.message}
+        </div>
+      )}
+
+      <header className="sticky top-0 z-30 border-b border-[#D4AF37]/25 bg-[#090704]/85 backdrop-blur-xl shadow-[0_4px_24px_rgba(0,0,0,0.6)]">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-[#F5D76E] via-[#D4AF37] to-[#B8860B] text-[#090704] shadow-[0_0_20px_rgba(212,175,55,0.4)]">
+              <Film className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-base font-black tracking-tight bg-gradient-to-r from-[#F5D76E] via-[#D4AF37] to-[#F5D76E] bg-clip-text text-transparent">
+                  أوريوم صب
+                </h1>
+                <span className="hidden sm:inline-flex items-center rounded-full border border-[#D4AF37]/40 bg-[#D4AF37]/10 px-2 py-0.5 text-[10px] font-bold text-[#F5D76E]">
+                  Anmar Mohameed
+                </span>
+                <span className="hidden md:inline-flex items-center gap-1 rounded-full border border-[#D4AF37]/25 bg-[#1a140a]/80 px-2.5 py-0.5 text-[10px] font-semibold text-amber-200/85">
+                  <Clock className="h-3 w-3 text-[#F5D76E]" />
+                  <span>{formattedGregorianDate}</span>
+                </span>
+              </div>
+              <p className="text-[11px] text-amber-200/65">AureumSub • الترجمة السينمائية الملكية</p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#D4AF37]/30 bg-[#1a140a]/80 px-3 py-2 text-xs font-bold text-amber-100 hover:border-[#D4AF37]/60 hover:bg-[#241b0d] transition"
+            >
+              <Upload className="h-4 w-4 text-[#F5D76E]" />
+              <span>رفع فيديو</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => subInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#D4AF37]/30 bg-[#1a140a]/80 px-3 py-2 text-xs font-bold text-amber-100 hover:border-[#D4AF37]/60 hover:bg-[#241b0d] transition"
+            >
+              <FileText className="h-4 w-4 text-[#D4AF37]" />
+              <span className="hidden sm:inline">استيراد ترجمة</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSettings((s) => !s)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#D4AF37]/30 bg-[#1a140a]/80 px-3 py-2 text-xs font-bold text-amber-100 hover:border-[#D4AF37]/60 hover:bg-[#241b0d] transition"
+            >
+              <Settings className="h-4 w-4 text-[#F5D76E]" />
+              <span className="hidden sm:inline">الإعدادات</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto w-full flex-1 grid max-w-7xl grid-cols-1 gap-5 p-4 lg:grid-cols-12">
+        <section className="space-y-4 lg:col-span-7">
+          <div className="overflow-hidden rounded-3xl border border-[#D4AF37]/30 bg-[#110d07]/85 shadow-[0_12px_40px_rgba(0,0,0,0.65),0_0_25px_rgba(212,175,55,0.08)] backdrop-blur-xl">
+            <div className="relative aspect-video w-full bg-black">
+              {isOverlayActive ? (
+                <SafePortal>{playerNode}</SafePortal>
+              ) : (
+                playerNode
+              )}
+            </div>
+
+            <div className="space-y-3 p-4 border-t border-[#D4AF37]/15">
+              <input
+                type="range"
+                min={0}
+                max={duration || 1}
+                step={0.1}
+                value={Math.min(currentTime, duration || 1)}
+                onChange={(e) => seekTo(parseFloat(e.target.value), false)}
+                className="w-full h-1.5 cursor-pointer accent-[#D4AF37]"
+                dir="ltr"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={togglePlay}
+                    className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#F5D76E] via-[#D4AF37] to-[#B8860B] text-[#090704] shadow-[0_0_16px_rgba(212,175,55,0.35)] hover:brightness-110 transition"
+                  >
+                    {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsMuted((m) => !m)}
+                    className="rounded-xl border border-[#D4AF37]/25 bg-[#1a140a]/80 p-2 text-amber-200 hover:bg-[#261d0f] transition"
+                  >
+                    {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+                  </button>
+                  <span className="font-mono text-xs text-amber-100/90" dir="ltr">
+                    {formatClockDisplay(currentTime)} / {formatClockDisplay(duration)}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowCustomize((s) => !s)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#D4AF37]/25 bg-[#1a140a]/80 px-3 py-2 text-xs font-bold text-amber-100 hover:border-[#D4AF37]/50 hover:bg-[#261d0f] transition"
+                  >
+                    <Sliders className="h-3.5 w-3.5 text-[#F5D76E]" />
+                    <span>تخصيص الترجمة</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleFullscreenMode}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#D4AF37]/50 bg-[#D4AF37]/15 px-3 py-2 text-xs font-black text-[#F5D76E] hover:bg-[#D4AF37]/25 transition"
+                  >
+                    <Maximize className="h-3.5 w-3.5" />
+                    <span>تكبير بالعرض</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-3xl border border-[#D4AF37]/25 bg-[#110d07]/85 p-4 space-y-4 shadow-[0_8px_32px_rgba(0,0,0,0.5)] backdrop-blur-xl">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 rounded-2xl border border-[#D4AF37]/25 bg-[#0c0905]/90 p-1">
+                <button
+                  type="button"
+                  onClick={() => setTranslationMode('fusha')}
+                  className={`rounded-xl px-3 py-1.5 text-xs font-black transition ${
+                    translationMode === 'fusha'
+                      ? 'bg-gradient-to-r from-[#B8860B] via-[#D4AF37] to-[#F5D76E] text-[#090704] shadow-md'
+                      : 'text-amber-200/75 hover:text-[#F5D76E]'
+                  }`}
+                >
+                فصحى حرفية
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <select
+                  value={exportFormat}
+                  onChange={(e) => setExportFormat(e.target.value)}
+                  className="rounded-xl border border-[#D4AF37]/30 bg-[#1a140a] px-3 py-2 text-xs font-bold text-amber-100 outline-none focus:border-[#F5D76E]"
+                >
+                  <option value="arabic">العربية فقط</option>
+                  <option value="dual">ثنائية اللغة</option>
+                  <option value="original">الأصلية فقط</option>
+                </select>
+                {['srt', 'vtt', 'txt'].map((ext) => (
+                  <button
+                    key={ext}
+                    type="button"
+                    onClick={() => handleExport(ext)}
+                    className="inline-flex items-center gap-1 rounded-xl border border-[#D4AF37]/25 bg-[#1a140a]/80 px-2.5 py-2 text-xs font-bold text-amber-100 hover:border-[#D4AF37]/50 hover:bg-[#261d0f] transition"
+                  >
+                    <Download className="h-3.5 w-3.5 text-[#F5D76E]" />
+                    <span>{ext.toUpperCase()}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {!isProcessing ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => runChunkedTranslation(false)}
+                  className="flex-1 inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-[#B8860B] via-[#D4AF37] to-[#F5D76E] px-5 py-3 text-sm font-black text-[#090704] shadow-[0_6px_28px_rgba(212,175,55,0.35)] hover:brightness-110 transition"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  <span>بدء الترجمة (التقطيع الذكي حتى ساعتين+)</span>
+                </button>
+                {failedChunksCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => runChunkedTranslation(true)}
+                    className="inline-flex items-center gap-1.5 rounded-2xl border border-rose-500/40 bg-rose-500/15 px-4 py-3 text-xs font-black text-rose-200 hover:bg-rose-500/25 transition"
+                  >
+                    <RefreshCw className="h-4 w-4" />
+                    <span>إعادة المقاطع الفاشلة ({failedChunksCount})</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={togglePauseProcessing}
+                  className="flex-1 inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-[#B8860B] to-[#D4AF37] px-4 py-3 text-xs font-black text-[#090704] hover:brightness-110 transition"
+                >
+                  {isPaused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
+                  <span>{isPaused ? 'استئناف الترجمة' : 'إيقاف مؤقت'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={cancelProcessing}
+                  className="inline-flex items-center gap-1.5 rounded-2xl border border-rose-500/40 bg-rose-500/15 px-4 py-3 text-xs font-black text-rose-200 hover:bg-rose-500/25 transition"
+                >
+                  <Square className="h-4 w-4" />
+                  <span>إلغاء</span>
+                </button>
+              </div>
+            )}
+
+            {chunks.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs text-amber-200/75">
+                  <span className="inline-flex items-center gap-1">
+                    <Layers className="h-3.5 w-3.5 text-[#F5D76E]" />
+                    المقاطع الصوتية ({chunks.filter((c) => c.status === 'done').length}/{chunks.length})
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                  {chunks.map((ch) => (
+                    <span
+                      key={ch.index}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-bold ${
+                        ch.status === 'done'
+                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                          : ch.status === 'error'
+                            ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                            : ch.status === 'processing'
+                              ? 'bg-[#D4AF37]/20 text-[#F5D76E] border border-[#D4AF37]/45'
+                              : 'bg-[#1a140a] text-amber-200/60 border border-[#D4AF37]/15'
+                      }`}
+                    >
+                      {ch.status === 'done' && <CheckCircle2 className="h-3 w-3" />}
+                      {ch.status === 'error' && <XCircle className="h-3 w-3" />}
+                      {ch.status === 'pending' && <Clock className="h-3 w-3" />}
+                      #{ch.index + 1}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {showCustomize && (
+            <div className="rounded-3xl border border-[#D4AF37]/25 bg-[#110d07]/85 p-4 space-y-3 shadow-[0_8px_32px_rgba(0,0,0,0.5)] backdrop-blur-xl">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-black text-[#F5D76E]">تخصيص مظهر الترجمة</h3>
+                <button
+                  type="button"
+                  onClick={handleResetSubtitlePosition}
+                  className="inline-flex items-center gap-1 rounded-xl border border-[#D4AF37]/35 bg-[#D4AF37]/10 px-2.5 py-1 text-[11px] font-bold text-[#F5D76E] hover:bg-[#D4AF37]/20 transition"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>إعادة تمركز الترجمة</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="space-y-1 text-xs text-amber-100/90 sm:col-span-2">
+                  <div className="flex justify-between">
+                    <span>معايرة التزامن (مع النطق)</span>
+                    <span className="font-mono text-[#F5D76E]" dir="ltr">
+                      {syncOffset >= 0 ? `+${syncOffset.toFixed(1)}s` : `${syncOffset.toFixed(1)}s`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-2}
+                    max={2}
+                    step={0.1}
+                    value={syncOffset}
+                    onChange={(e) => setSyncOffset(parseFloat(e.target.value))}
+                    className="w-full accent-[#D4AF37]"
+                    dir="ltr"
+                  />
+                </label>
+                <label className="space-y-1 text-xs text-amber-100/90">
+                  <div className="flex justify-between">
+                    <span>حجم الخط</span>
+                    <span className="font-mono text-[#F5D76E]">{fontSize}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={10}
+                    max={48}
+                    value={fontSize}
+                    onChange={(e) => setFontSize(Number(e.target.value))}
+                    className="w-full accent-[#D4AF37]"
+                  />
+                </label>
+                <label className="space-y-1 text-xs text-amber-100/90">
+                  <div className="flex justify-between">
+                    <span>شفافية الخلفية</span>
+                    <span className="font-mono text-[#F5D76E]">{bgOpacity}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={bgOpacity}
+                    onChange={(e) => setBgOpacity(Number(e.target.value))}
+                    className="w-full accent-[#D4AF37]"
+                  />
+                </label>
+                <label className="space-y-1 text-xs text-amber-100/90">
+                  <div className="flex justify-between">
+                    <span>الارتفاع عن الأسفل</span>
+                    <span className="font-mono text-[#F5D76E]">{verticalPos}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={4}
+                    max={45}
+                    value={verticalPos}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setVerticalPos(v);
+                      setSubtitlePos((prev) => ({
+                        x: prev.x,
+                        y: Math.max(4, Math.min(92, 100 - v)),
+                      }));
+                    }}
+                    className="w-full accent-[#D4AF37]"
+                  />
+                </label>
+                <label className="flex items-center justify-between text-xs text-amber-100/90">
+                  <span>لون النص</span>
+                  <input
+                    type="color"
+                    value={fontColor}
+                    onChange={(e) => setFontColor(e.target.value)}
+                    className="h-8 w-14 rounded-lg border border-[#D4AF37]/30 bg-transparent cursor-pointer"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
+
+          {showSettings && (
+            <div className="rounded-3xl border border-[#D4AF37]/25 bg-[#110d07]/90 p-4 space-y-3 shadow-[0_8px_32px_rgba(0,0,0,0.5)] backdrop-blur-xl">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-black text-[#F5D76E]">إعدادات Gemini والميكروفون</h3>
+                <button
+                  type="button"
+                  onClick={handleMicTest}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#D4AF37]/30 bg-[#1a140a] px-3 py-1.5 text-xs font-bold text-amber-100 hover:bg-[#261d0f]"
+                >
+                  <Mic className="h-3.5 w-3.5 text-emerald-400" />
+                  <span>اختبار الميكروفون</span>
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#D4AF37]/35 bg-[#D4AF37]/10 px-3 py-2 text-[11px]">
+                <span className="font-bold text-[#F5D76E]">
+                  الوضع التلقائي: {PRIMARY_FLASH_MODEL}
+                </span>
+                <span className="font-mono text-emerald-300">النشط: {activeEngineModel}</span>
+              </div>
+              <p className="text-[11px] text-amber-200/70">حالة الميكروفون: {micStatus}</p>
+              <label className="block space-y-1 text-xs text-amber-100/90">
+                <span>مدة المقطع الصوتي (ثانية)</span>
+                <input
+                  type="number"
+                  min={15}
+                  max={180}
+                  value={chunkSeconds}
+                  onChange={(e) => setChunkSeconds(Math.max(15, Number(e.target.value) || 45))}
+                  className="w-full rounded-xl border border-[#D4AF37]/30 bg-[#1a140a] px-3 py-2 text-xs text-amber-50 outline-none focus:border-[#F5D76E]"
+                />
+              </label>
+            </div>
+          )}
+        </section>
+
+        <section className="space-y-4 lg:col-span-5">
+          <div className="rounded-3xl border border-[#D4AF37]/25 bg-[#110d07]/85 p-4 shadow-[0_8px_32px_rgba(0,0,0,0.5)] backdrop-blur-xl">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-black text-[#F5D76E]">محرر الترجمة ثنائي اللغة</h2>
+              <span className="rounded-full border border-[#D4AF37]/30 bg-[#D4AF37]/10 px-2.5 py-0.5 text-[11px] font-bold text-[#F5D76E]">
+                {cues.length} سطر
+              </span>
+            </div>
+
+            <div className="max-h-[460px] space-y-2 overflow-y-auto pr-1">
+              {cues.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-[#D4AF37]/25 bg-[#0c0905]/50 p-8 text-center text-xs text-amber-200/65">
+                  لا توجد أسطر ترجمة بعد. ابدأ الترجمة أو استورد ملف SRT / VTT.
+                </div>
+              ) : (
+                cues.map((cue) => {
+                  const isActive = cue.id === activeCueId;
+                  return (
+                    <div
+                      key={cue.id}
+                      onClick={() => seekTo(cue.start, true)}
+                      className={`cursor-pointer rounded-2xl border p-3 transition space-y-1.5 ${
+                        isActive
+                          ? 'border-[#D4AF37]/70 bg-[#D4AF37]/15 shadow-[0_0_16px_rgba(212,175,55,0.18)]'
+                          : 'border-[#D4AF37]/15 bg-[#17120a]/70 hover:border-[#D4AF37]/40'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-[11px] font-mono text-amber-200/65" dir="ltr">
+                        <span>
+                          {formatClockDisplay(cue.start)} → {formatClockDisplay(cue.end)}
+                        </span>
+                      </div>
+                      {cue.originalText && (
+                        <p dir="ltr" className="text-left text-xs text-amber-100/65">
+                          {cue.originalText}
+                        </p>
+                      )}
+                      <textarea
+                        value={cue.arabicText}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => updateCueArabic(cue.id, e.target.value)}
+                        rows={2}
+                        className="w-full resize-none rounded-xl border border-[#D4AF37]/20 bg-[#0b0804]/90 px-2.5 py-1.5 text-xs font-bold text-[#F5D76E] outline-none focus:border-[#D4AF37]"
+                      />
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-3xl border border-[#D4AF37]/25 bg-[#110d07]/85 p-4 shadow-[0_8px_32px_rgba(0,0,0,0.5)] backdrop-blur-xl">
+            <h3 className="mb-2 text-xs font-black text-[#F5D76E]">سجل المعالجة المباشر</h3>
+            <div className="max-h-40 space-y-1 overflow-y-auto font-mono text-[11px]">
+              {logs.length === 0 ? (
+                <p className="text-amber-200/45">لا توجد سجلات بعد.</p>
+              ) : (
+                logs.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className={`rounded-lg px-2 py-1 ${
+                      entry.level === 'error'
+                        ? 'bg-rose-500/10 text-rose-300'
+                        : entry.level === 'warn'
+                          ? 'bg-[#D4AF37]/15 text-[#F5D76E]'
+                          : entry.level === 'success'
+                            ? 'bg-emerald-500/10 text-emerald-300'
+                            : 'bg-[#1a140a]/80 text-amber-100/80'
+                    }`}
+                  >
+                    <span className="ml-2 opacity-60">[{entry.stamp}]</span>
+                    <span>{entry.message}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer className="mt-6 border-t border-[#D4AF37]/30 bg-[#090704]/90 backdrop-blur-xl">
+        <div className="mx-auto flex max-w-7xl flex-col items-center justify-center gap-1.5 px-4 py-4 text-center">
+          <div className="inline-flex items-center gap-1.5 rounded-full border border-[#D4AF37]/30 bg-[#D4AF37]/10 px-3 py-1 text-[11px] font-bold text-[#F5D76E]">
+            <Clock className="h-3.5 w-3.5 text-[#D4AF37]" />
+            <span>{formattedGregorianDate}</span>
+          </div>
+          <p className="text-xs font-bold tracking-wide bg-gradient-to-r from-[#B8860B] via-[#F5D76E] to-[#B8860B] bg-clip-text text-transparent">
+            © جميع الحقوق محفوظة لـ Anmar Mohameed — AureumSub
+          </p>
+          <p className="text-[10px] text-amber-200/50">
+            أوريوم صب • الترجمة السينمائية الملكية بالفصحى الدقيقة
+          </p>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <AppErrorBoundary>
+      <CineSubProCore />
+    </AppErrorBoundary>
+  );
+}  
